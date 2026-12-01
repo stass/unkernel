@@ -111,8 +111,8 @@ parts that are easy to get wrong.
   point, copies the memory (without the pages the kernel reports free,
   `copySnapshotMemory()`: they stay zero, and `KernelSnapshot.freeBytes`
   says how much was left out) and seals every disk. It resolves with a
-  `KernelSnapshot` (the whole memory, the kernel's `linux_banner` as its
-  fingerprint, the guest's monotonic time, the console size, unread
+  `KernelSnapshot` (the whole memory, the kernel's fingerprint (the hex
+  of the module's `build_id` section, else its `linux_banner`), the guest's monotonic time, the console size, unread
   console input, the CPU count (`cpus`), each disk's `DiskSnapshotState`,
   the other devices' `DeviceSnapshots` and the host's detachable terminal
   sessions, `ttys`) once the disks are durable.

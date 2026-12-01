@@ -56,7 +56,7 @@ export interface SessionMeta {
 	kernelUrl: string;
 	/** CPUs it ran on, which a resume needs (KernelSnapshot.cpus); absent in sessions from before SMP ones: 1. */
 	cpus?: number;
-	/** Linux's banner of the kernel that saved it. */
+	/** The fingerprint of the kernel build that saved it (KernelSnapshot.fingerprint). */
 	fingerprint: string;
 	memoryMiB: number;
 	/** The options that decide the machine's devices: a restore needs the same. */

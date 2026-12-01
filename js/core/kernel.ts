@@ -300,6 +300,25 @@ function moduleFeature(module: WebAssembly.Module, feature: string): boolean | u
 }
 
 /**
+ * The module's build id in hex: the linker's "build_id" custom section
+ * (wasm-ld --build-id, a hash of the link), a LEB128 length and the bytes.
+ * "" without one.
+ */
+function moduleBuildId(module: WebAssembly.Module): string {
+	const secs = WebAssembly.Module.customSections(module, "build_id");
+	if (secs.length !== 1) return "";
+	const b = new Uint8Array(secs[0]!);
+	let n = 0, s = 0, p = 0, c: number;
+	do {
+		c = b[p++]!;
+		n += (c & 0x7f) * 2 ** s;
+		s += 7;
+	} while (c & 0x80 && p < b.length);
+	if (n === 0 || p + n !== b.length) return "";
+	return Array.from(b.subarray(p), (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/**
  * Does this kernel module import a 64-bit (memory64) memory?
  *
  * The kernel comes in two builds of the same code: vmlinux (wasm64:
@@ -423,7 +442,11 @@ export class Kernel {
 	bootTime = 0;
 	/** Polled from the clock import, if set (KernelPoller). */
 	poller: KernelPoller | null = null;
-	/** The kernel build: its linux_banner (compile time and build number), once instantiated. */
+	/**
+	 * The kernel build, once instantiated: the module's build id in hex
+	 * (moduleBuildId()), or without one its linux_banner (compile time and
+	 * build number); "" with neither.
+	 */
 	fingerprint = "";
 	/** The MAC kwnet got (wasm_driver_net_init), once the guest's driver started; null before or without a network. */
 	netMac: Uint8Array | null = null;
@@ -1334,7 +1357,7 @@ export class Kernel {
 		};
 
 		this.irqAddr = addr("wasm_host_irqs");
-		this.fingerprint = ex.linux_banner instanceof WebAssembly.Global ? this.cstr(addr("linux_banner"), 512).trim() : "";
+		this.fingerprint = moduleBuildId(module) || (ex.linux_banner instanceof WebAssembly.Global ? this.cstr(addr("linux_banner"), 512).trim() : "");
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
