@@ -300,6 +300,12 @@ function moduleFeature(module: WebAssembly.Module, feature: string): boolean | u
 }
 
 /**
+ * Why a kernel without a fingerprint (Kernel.fingerprint) can neither take
+ * nor resume a snapshot: any other build's snapshot would match it.
+ */
+const NO_FINGERPRINT = "snapshot: this kernel build has no fingerprint to match a snapshot to (no build id, no linux_banner)";
+
+/**
  * The module's build id in hex: the linker's "build_id" custom section
  * (wasm-ld --build-id, a hash of the link), a LEB128 length and the bytes.
  * "" without one.
@@ -903,8 +909,9 @@ export class Kernel {
 	 * copy (exit kind "stopped"), so the disks stay as saved. Rejects if a
 	 * task does not park within 2 s (the error names it), if I/O is in
 	 * flight, if a disk cannot be part of a snapshot (one without
-	 * snapshotSeal, or an overlay kept only in memory that was written), or
-	 * if shm requests are waiting for the kernel. The other devices keep
+	 * snapshotSeal, or an overlay kept only in memory that was written), if
+	 * shm requests are waiting for the kernel, or if the kernel has no
+	 * fingerprint to match a restore to (NO_FINGERPRINT). The other devices keep
 	 * their host side's state (DeviceSnapshots); vsock connections and the
 	 * network's TCP connections do not survive a restore (the guest's get
 	 * reset), except the 9p sessions of host file systems, which the vsock
@@ -923,6 +930,7 @@ export class Kernel {
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
 		if (!this.exports?.kw_resume) return Promise.reject(new Error("snapshot: this kernel cannot resume one (no kw_resume)"));
+		if (!this.fingerprint) return Promise.reject(new Error(NO_FINGERPRINT));
 		// State only a device's host holds (virtio-gpu resources and 3D contexts) while a guest program
 		// runs: refused at once, as the snapshot point would, instead of after parking the guest (whose
 		// tasks waiting on that device may not park within the time given).
@@ -947,6 +955,7 @@ export class Kernel {
 	loadSnapshot(s: KernelSnapshot): void {
 		if (s.version !== 1) throw new Error(`snapshot: unsupported version ${s.version}`);
 		if (!this.exports?.kw_resume) throw new Error("snapshot: this kernel cannot resume one (no kw_resume)");
+		if (!this.fingerprint) throw new Error(NO_FINGERPRINT);
 		if (s.fingerprint !== this.fingerprint)
 			throw new Error(`snapshot: saved by another kernel build ("${s.fingerprint}", this one is "${this.fingerprint}")`);
 		// Overwrites the data segments that instantiation applied; the
