@@ -22,6 +22,11 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifdef __FreeBSD__
+/* freebsd-unkernel's AF_VSOCK; its sockaddr_vm starts with svm_len. */
+#include <sys/vm_sockets.h>
+#define kw_sockaddr_vm sockaddr_vm
+#else
 #ifndef AF_VSOCK
 #define AF_VSOCK 40
 #endif
@@ -30,6 +35,7 @@ struct kw_sockaddr_vm {
 	unsigned int svm_port, svm_cid;
 	unsigned char svm_zero[4];
 };
+#endif
 
 void kw_log(const char *fmt, ...)
 {
@@ -305,6 +311,9 @@ static int link_connect(void)
 	int fd = -1;
 	if (!strncmp(spec, "vsock:", 6)) {
 		struct kw_sockaddr_vm a = {0};
+#ifdef __FreeBSD__
+		a.svm_len = sizeof a;
+#endif
 		a.svm_family = AF_VSOCK;
 		a.svm_cid = strtoul(spec + 6, NULL, 10);
 		const char *c = strchr(spec + 6, ':');
