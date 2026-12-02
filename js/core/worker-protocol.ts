@@ -131,6 +131,8 @@ export interface WorkerBootSpec {
 	 * the spec and checks them against it, as inline.
 	 */
 	restore?: KernelSnapshot;
+	/** CreateKernelOptions.adoptDisks. */
+	adoptDisks?: boolean;
 	/**
 	 * The vsock connections (`guestPort:hostPort`) the restored kernel keeps:
 	 * those of the host file systems the owner serves again (MountTable.restore()).

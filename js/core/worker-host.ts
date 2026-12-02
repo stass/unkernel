@@ -1284,6 +1284,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			shared,
 			console: consoleRing,
 			restore,
+			adoptDisks: opts.adoptDisks,
 			vsockKeep,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 		};

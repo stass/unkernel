@@ -447,6 +447,28 @@ test("snapshots: a CowDisk's write generation starts with the first write after 
 	assert.match(snapshotDiskMismatch([d.snapshotState()], [d2]) ?? "", /written after the snapshot \(generation 7, the snapshot has 6\)/);
 });
 
+test("snapshots: adopted disks are checked for their count, sizes, read-only flags and being unwritten", async () => {
+	const { d } = await openDisk();
+	await wr(d, 0, fill(1));
+	const saved = [{ ...d.snapshotSeal().state, size: 64 * B, readOnly: false }];
+	// Another disk of the same shape, never written: its own identity does not matter.
+	const { d: other, store } = await openDisk();
+	store.uid = "another-uid";
+	assert.equal(other.snapshotState().gen, 0);
+	assert.match(snapshotDiskMismatch(saved, [other]) ?? "", /is not the disk of the snapshot|generation 0/);
+	assert.equal(snapshotDiskMismatch(saved, [other], true), null);
+	const { d: small } = await openDisk({}, new ZeroBase(32 * B));
+	assert.match(snapshotDiskMismatch(saved, [small], true) ?? "", /has 131072 bytes, the snapshot's had 262144/);
+	const ro = Object.assign(Object.create(other), { readOnly: true }) as BlockDevice;
+	assert.match(snapshotDiskMismatch(saved, [ro], true) ?? "", /is read-only, the snapshot's was not/);
+	assert.match(snapshotDiskMismatch(saved, [other, other], true) ?? "", /was not in the snapshot/);
+	// A snapshot that did not record the disks' sizes cannot adopt them.
+	assert.match(snapshotDiskMismatch([d.snapshotState()], [other], true) ?? "", /records no size/);
+	// A disk the guest has written is never taken for a fresh copy.
+	await wr(other, 0, fill(2));
+	assert.match(snapshotDiskMismatch(saved, [other], true) ?? "", /cannot be adopted: it was written since it was made \(generation 1\)/);
+});
+
 test("snapshots: a seal saves exactly the blocks written before it, even while the guest writes on", async () => {
 	const { d, store } = await openDisk();
 	await wr(d, 1 * B, fill(0xa1));

@@ -188,11 +188,16 @@ parts that are easy to get wrong.
   snapshot needs exactly its own count; `cpus` defaults to the
   snapshot's, which also picks the bundle's SMP kernel, and a platform
   that gives fewer CPUs rejects in `Kernel.boot()`), the disks
-  (`snapshotDiskMismatch()`) and the devices (`snapshotDeviceMismatch()`:
+  (`snapshotDiskMismatch()`, with each disk's size and read-only flag,
+  which `snapshot()` records) and the devices (`snapshotDeviceMismatch()`:
   display, sound, soundIn, camera, vsock, shm, network and gpu each configured as when saved,
   the network with the same MAC, since the restored kernel has exactly the
   drivers it had); a mismatch rejects naming it, with no fallback. A UP
   snapshot on the SMP kernel or the reverse fails the fingerprint check.
+  `adoptDisks` takes the disks on the caller's word, for a snapshot shipped
+  with copies of its disks: identities and stamps are not compared, but
+  sizes and read-only flags are, and a writable disk must be unwritten
+  since it was made (generation 0).
   It then instantiates the same build (CPU 0 only), copies the memory in
   and enters `kw_resume`; the kernel starts the other CPUs again
   (`wasm_cpu_start`), and each CPU thread of a restored kernel enters

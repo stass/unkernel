@@ -258,10 +258,15 @@ const diskName = (i: number) => `wd${String.fromCharCode(97 + i)}`;
 /**
  * Why `disks` cannot resume `saved` (a snapshot's disks), or null if they
  * can: the same number of disks, each with the same identity, write
- * generation and stamp. A disk that changed after the snapshot would not match the
- * restored kernel's caches (its file systems would be corrupted).
+ * generation and stamp, size and read-only flag. A disk that changed after
+ * the snapshot would not match the restored kernel's caches (its file
+ * systems would be corrupted). With `adopt` (CreateKernelOptions.adoptDisks)
+ * the caller vouches for the content: identities and stamps are not
+ * compared, but sizes and read-only flags are, and a writable disk must
+ * never have been written since it was made (generation 0), so that a disk
+ * the guest has used is never taken for a fresh copy.
  */
-export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDevice[]): string | null {
+export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDevice[], adopt = false): string | null {
 	for (let i = 0; i < Math.max(saved.length, disks.length); i++) {
 		const s = saved[i], d = disks[i];
 		if (!d) return `disk ${diskName(i)} (${s!.name}) is missing: the snapshot has ${saved.length} disk(s), ${disks.length} given`;
@@ -273,12 +278,23 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 		} catch (e) {
 			return `disk ${diskName(i)}: ${(e as Error).message}`;
 		}
-		if (now.identity !== s.identity)
-			return `disk ${diskName(i)} (${now.name}) is not the disk of the snapshot (${s.name})`;
-		if (now.gen !== s.gen)
-			return `disk ${diskName(i)} (${now.name}) was written after the snapshot (generation ${now.gen}, the snapshot has ${s.gen})`;
-		if ((now.stamp ?? "") !== (s.stamp ?? ""))
-			return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
+		if (adopt) {
+			if (s.size === undefined || s.readOnly === undefined)
+				return `disk ${diskName(i)} cannot be adopted: the snapshot records no size or read-only flag for it`;
+			if (!d.readOnly && now.gen !== 0)
+				return `disk ${diskName(i)} (${now.name}) cannot be adopted: it was written since it was made (generation ${now.gen})`;
+		} else {
+			if (now.identity !== s.identity)
+				return `disk ${diskName(i)} (${now.name}) is not the disk of the snapshot (${s.name})`;
+			if (now.gen !== s.gen)
+				return `disk ${diskName(i)} (${now.name}) was written after the snapshot (generation ${now.gen}, the snapshot has ${s.gen})`;
+			if ((now.stamp ?? "") !== (s.stamp ?? ""))
+				return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
+		}
+		if (s.size !== undefined && s.size !== d.size)
+			return `disk ${diskName(i)} has ${d.size} bytes, the snapshot's had ${s.size}`;
+		if (s.readOnly !== undefined && s.readOnly !== !!d.readOnly)
+			return `disk ${diskName(i)} is ${d.readOnly ? "read-only" : "writable"}, the snapshot's was not`;
 	}
 	return null;
 }

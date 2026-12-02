@@ -458,6 +458,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				flushOutput: flush,
 				consoleSize: spec.consoleSize,
 				restore: spec.restore && receivedSnapshot(spec.restore),
+				adoptDisks: spec.adoptDisks,
 				profile: spec.profile,
 				// The owner sends the size its display function returns; the kernel asks at the first open.
 				display: typeof displaySize === "object" ? () => displaySize as DisplaySize : displaySize,

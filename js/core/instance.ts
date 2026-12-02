@@ -81,6 +81,17 @@ export interface CreateKernelOptions {
 	 */
 	restore?: KernelSnapshot;
 	/**
+	 * With `restore`: take `disks` on the caller's word. Their identities,
+	 * write generations and stamps are not checked, only their count, sizes
+	 * and read-only flags. The caller vouches that each holds exactly what
+	 * the snapshot's disk held when it was taken, as when a snapshot made
+	 * on one host is shipped with copies of its disks to another (whose
+	 * disk identities the first could not know). A disk that differs gives
+	 * the restored kernel caches that do not match it: a corrupted file
+	 * system.
+	 */
+	adoptDisks?: boolean;
+	/**
 	 * The kernel: a URL (a path or file: URL on Node), bytes, a Response or
 	 * a compiled WebAssembly.Module. Default: the bundled kernel
 	 * (unkernel.wasm next to the entry: the kernel and the base initramfs,
@@ -1302,6 +1313,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 			spawnSampler: platform.spawnSampler,
 			restore: opts.restore,
+			adoptDisks: opts.adoptDisks,
 			display: opts.display ?? (opts.gpu ? true : undefined),
 			onDisplay: opts.onDisplay,
 			onInput: opts.onInput,

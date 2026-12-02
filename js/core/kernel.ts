@@ -247,6 +247,8 @@ export interface KernelConfig {
 	 * boot() rejects otherwise.
 	 */
 	restore?: KernelSnapshot;
+	/** With `restore`: take the disks on the caller's word (CreateKernelOptions.adoptDisks). */
+	adoptDisks?: boolean;
 	/**
 	 * CPUs to offer an SMP kernel (CONFIG_SMP), each one more instance of
 	 * the module in its own thread (spawnCpu). Default 1. A UP kernel
@@ -1057,7 +1059,8 @@ export class Kernel {
 			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
 			...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
 			monotonicMs: this.wasi.monotonicMs(),
-			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
+			consoleSize: this.consoleSize, input,
+			disks: sealed.map((s, i) => ({ ...s.state, size: this.block.disks[i]!.size, readOnly: !!this.block.disks[i]!.readOnly })),
 			devices: this.saveDevices(),
 		};
 		try {
@@ -1298,7 +1301,7 @@ export class Kernel {
 		if (restore) {
 			// A disk that changed since the snapshot would not match the restored caches.
 			const why = snapshotCpuMismatch(restore, this.cpus)
-				?? snapshotDiskMismatch(restore.disks ?? [], this.block.disks)
+				?? snapshotDiskMismatch(restore.disks ?? [], this.block.disks, !!this.opts.adoptDisks)
 				?? snapshotDeviceMismatch(restore.devices ?? {}, this.devicesPresent(), this.opts.net?.mac)
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);

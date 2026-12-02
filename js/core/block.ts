@@ -121,6 +121,9 @@ export interface DiskSnapshotState {
 	gen: number;
 	/** What changes when another program writes the disk (a file's size and mtime), if known. */
 	stamp?: string;
+	/** The disk's size in bytes and whether it was read-only (snapshot() records both; adoptDisks checks them). */
+	size?: number;
+	readOnly?: boolean;
 }
 
 /** Block I/O counters of one kernel (Kernel.block.stats). */
