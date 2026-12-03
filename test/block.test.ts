@@ -582,7 +582,7 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 // that answers single Range requests from a pattern image and records them.
 const KiB = 1024, CS = 256 * KiB;
 
-async function rangeServer(size: number, { fail, hold }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined } = {}) {
+async function rangeServer(size: number, { fail, hold, bare }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined; bare?: boolean } = {}) {
 	const img = new Uint8Array(size);
 	for (let i = 0; i < size; i++) img[i] = (i * 7 + (i >> 12)) & 255;
 	const ranges: Array<[number, number]> = [];
@@ -592,7 +592,9 @@ async function rangeServer(size: number, { fail, hold }: { fail?: (start: number
 		const start = Number(m[1]), end = Math.min(size - 1, Number(m[2]));
 		ranges.push([start, end + 1]);
 		if (fail?.(start, end + 1)) { res.writeHead(500); res.end(); return; }
-		res.writeHead(206, { "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1, etag: '"img"' });
+		// bare: a cross-origin response that exposes no headers (Vercel Blob's).
+		res.writeHead(206, bare ? { "content-length": end - start + 1 } :
+			{ "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1, etag: '"img"' });
 		const wait = hold?.(start, end + 1);
 		if (wait) {
 			res.write(img.subarray(start, start + CS));
@@ -689,6 +691,45 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 	} finally {
 		gate.resolve();
 		await s.close();
+	}
+});
+
+// HttpBaseOptions.size: the caller knows the image's size (a manifest), so
+// a server whose Content-Range the page cannot read (a cross-origin store
+// that exposes no headers) still serves it.
+test("HttpBase size: without readable Content-Range the image opens with the caller's size, and reads, prefetch and strict work", async () => {
+	const size = 4 * 1024 * KiB + 1000;
+	const s = await rangeServer(size, { bare: true });
+	try {
+		await assert.rejects(HttpBase.open(s.url, { prefetch: false }), /does not support Range requests/);
+		const b = await HttpBase.open(s.url, { size, strict: true, prefetch: 2 * CS, background: false, readAhead: false });
+		assert.equal(b.size, size);
+		assert.equal(b.identity, `${s.url} ${size}`);
+		while (b.stats.prefetchState === "running") await new Promise((r) => setTimeout(r, 5));
+		assert.equal(b.stats.prefetchState, "done");
+		assert.equal(b.stats.prefetchBytes, CS);   // chunk 0 came with open()
+		await readSeq(b, s.img, 0, size, 300 * KiB);
+		assert.deepEqual(await b.read(size - 10, 10), s.img.subarray(size - 10));
+	} finally {
+		await s.close();
+	}
+});
+
+test("HttpBase size: a response that disagrees with the caller's size fails", async () => {
+	const size = 2 * 1024 * KiB;
+	const bare = await rangeServer(size, { bare: true });
+	const full = await rangeServer(size);
+	try {
+		// A readable Content-Range still has to agree.
+		await assert.rejects(HttpBase.open(full.url, { size: size + CS, prefetch: false }), /size/);
+		// A first chunk shorter than asked: the image is smaller than said.
+		await assert.rejects(HttpBase.open(bare.url, { size: CS * 2, chunkSize: 4 * CS, prefetch: false }), /short, or not of size/);
+		// A tail read the server cannot fill.
+		const b = await HttpBase.open(bare.url, { size: size + CS, prefetch: false, readAhead: false });
+		await assert.rejects(Promise.resolve(b.read(size + 10, 10)), /short range read/);
+	} finally {
+		await bare.close();
+		await full.close();
 	}
 });
 

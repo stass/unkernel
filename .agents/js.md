@@ -244,7 +244,7 @@ parts that are easy to get wrong.
   synced before the first write of each generation); the image's size and
   mtime are the stamp. A CowDisk without a store can be in a snapshot only
   while unwritten and over a base with an identity (FileBase: path, size,
-  mtime; HttpBase: URL, size, ETag). A disk without these methods (a
+  mtime; HttpBase: URL, size, ETag; see `size` below). A disk without these methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
   content (`DistroDisk`), with the underlying disk's stamp.
@@ -2052,6 +2052,14 @@ parts that are easy to get wrong.
   directly, read-only). `HttpBase` with `strict` refuses a range whose
   total size or ETag (or Last-Modified) differs from what `open()` saw,
   so a changed image fails reads instead of mixing two images.
+- `HttpBase` `size` (the `http` spec's `size`): the image's size from a
+  manifest, for a server whose Content-Range the page cannot read (a
+  cross-origin store that exposes no headers, such as Vercel Blob).
+  `open()` then needs only a 206 of the length asked for (a readable
+  Content-Range must still agree), later ranges without a readable one
+  are held to their length, and with no readable ETag either the identity
+  is the URL and the size: the URL must name the content (a hash), since
+  nothing tells another image of the same size. Tests: `test/block.test.ts` ("HttpBase size").
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request

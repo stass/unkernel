@@ -1044,7 +1044,8 @@ export interface HttpBaseOptions {
 	 * Every range must come from the image open() saw: the same total size
 	 * and, when open() got one, the same ETag (or Last-Modified). A range of
 	 * a changed image then fails (EIO in the guest) instead of mixing two
-	 * images' blocks. Default false.
+	 * images' blocks (with `size` and no readable Content-Range, a range is
+	 * held to its length instead of the total). Default false.
 	 */
 	strict?: boolean;
 	/**
@@ -1068,6 +1069,16 @@ export interface HttpBaseOptions {
 	 * is false; false: nothing.
 	 */
 	background?: number | false;
+	/**
+	 * The image's size, from the caller (a manifest). open() then does not
+	 * need a readable Content-Range (a cross-origin server that exposes no
+	 * headers, such as Vercel Blob): a response without one is held only to
+	 * status 206 and the length asked for, and one with one must agree.
+	 * Without a readable validator either, nothing then tells another image
+	 * of the same size at the same URL, so the URL must name the content (a
+	 * hash), and the identity is the URL and the size.
+	 */
+	size?: number;
 	/** Host diagnostics (a failed prefetch); default console.warn. */
 	log?: (msg: string) => void;
 }
@@ -1120,24 +1131,27 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, prefetch, background, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, prefetch, background, size, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+		if (size !== undefined && !(Number.isSafeInteger(size) && size > 0)) throw new Error(`${url}: bad size ${size}`);
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-		const cr = r.headers.get("content-range");
-		const m = cr && /\/(\d+)\s*$/.exec(cr);
-		if (r.status !== 206 || !m) {
+		const total = totalOf(r);
+		if (r.status !== 206 || (total === undefined && size === undefined) || (size !== undefined && total !== undefined && total !== size)) {
 			void r.body?.cancel().catch(() => {});
-			throw new Error(`${url}: server does not support Range requests`);
+			throw new Error(r.status === 206 && total !== undefined ? `${url}: size ${total}, not ${size}` : `${url}: server does not support Range requests`);
 		}
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
-		b.size = Number(m[1]);
+		b.size = size ?? total!;
+		if (size !== undefined && head.length !== Math.min(chunkSize, size))
+			throw new Error(`${url}: ${head.length} bytes for range 0-${chunkSize - 1}: short, or not of size ${size}`);
+		b.#sized = size !== undefined;
 		if (log) b.log = log;
 		const validator = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		b.identity = `${url} ${b.size} ${validator}`;
+		b.identity = b.#sized && !validator ? `${url} ${b.size}` : `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
 		b.chunkSize = chunkSize;
@@ -1216,6 +1230,13 @@ export class HttpBase implements DiskBase {
 
 	/** The validator open() saw ("" if the server sends none). */
 	#seen = "";
+	/** open() was given the size (HttpBaseOptions.size): a range without a readable Content-Range is taken on its length. */
+	#sized = false;
+
+	/** A 206 response's total size for #check: unknown (not checked) only where open() was given the size. */
+	#total(r: Response): number | undefined {
+		return totalOf(r) ?? (this.#sized ? undefined : -1);
+	}
 
 	/**
 	 * Fetch a part of the image, from the browser's HTTP cache if it has it,
@@ -1309,7 +1330,7 @@ export class HttpBase implements DiskBase {
 			const r = await this.#get({ range: `bytes=${start}-${end - 1}` }, (r) => {
 				if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
 				if (this.validator !== null || this.#seen)
-					this.#check(r, totalOf(r) ?? -1, what, this.validator ?? this.#seen);
+					this.#check(r, this.#total(r), what, this.validator ?? this.#seen);
 			});
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
@@ -1443,7 +1464,7 @@ export class HttpBase implements DiskBase {
 					this.#check(r, len === null ? undefined : Number(len), "GET", validator);
 				} else {
 					if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-					this.#check(r, totalOf(r) ?? -1, `${what} ${from}-${to - 1}`, validator);
+					this.#check(r, this.#total(r), `${what} ${from}-${to - 1}`, validator);
 				}
 			});
 			if (!r.body) throw new Error("no response body");
