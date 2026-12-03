@@ -222,6 +222,28 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 	const rb = await cl.req({ op: "readBuffer", buffer: buf, offset: 5, size: 21 });
 	check(`${label} buffer round trip`, rb.bin.length === 21 && rb.bin.every((v, i) => v === data[i + 5]));
 
+	// (b2) vkCmdFillBuffer with a pattern to VK_WHOLE_SIZE (-1): the words from the
+	// offset to the buffer's end (the submit's upload space counts them)
+	{
+		const fc = new Client(renderer);
+		await fc.req({ op: "hello", version: 1 });
+		const fb = 1;
+		fc.post({ op: "vkCreateBuffer", id: fb, size: 4102, usage: 0x2 | 0x1 });
+		fc.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdFillBuffer", dstBuffer: fb, dstOffset: 0, size: 8, data: 0x01010101 },
+			{ c: "vkCmdFillBuffer", dstBuffer: fb, dstOffset: 8, size: -1, data: 0x0a0b0c0d },
+		] });
+		let w = null, err = "";
+		try {
+			const r = (await fc.req({ op: "readBuffer", buffer: fb, offset: 0, size: 4100 })).bin; // the 2 tail bytes are not a word
+			w = new Uint32Array(r.buffer.slice(r.byteOffset, r.byteOffset + r.length));
+		} catch (e) {
+			err = String(e?.message || e);
+		}
+		check(`${label} fill to VK_WHOLE_SIZE with a pattern`, w && w.length === 1025 && w[0] === 0x01010101 && w[1] === 0x01010101 && w.subarray(2).every((v) => v === 0x0a0b0c0d), err || `${w?.length} words: ${w?.[0]?.toString(16)} ${w?.[2]?.toString(16)} ${w?.[1024]?.toString(16)}`);
+		fc.conn.close();
+	}
+
 	// (c) triangle
 	const W = 64, H = 64;
 	const img = nid(), view = nid(), rp = nid(), fb = nid();
@@ -371,6 +393,28 @@ async function suite(device, adapter, translator, label, shaderBytes) {
 		await cl.req({ op: "sync" });
 		const wr = new Float32Array((await cl.req({ op: "readBuffer", buffer: wbo, offset: 0, size: 4096 })).bin.buffer);
 		check(`${label} 512-wide workgroup doubles 1000 floats`, wr.every((v, i) => v === (i < 1000 ? (i + 0.5) * 2 : i + 0.5)), `${wr[0]},${wr[600]},${wr[999]},${wr[1000]}`);
+		// small fills between dispatches with push constants: the submit's
+		// upload space counts the padding to each push block's alignment
+		const pf = nid();
+		cl.post({ op: "vkCreateBuffer", id: pf, size: 64, usage: 0x2 | 0x1 });
+		const step = (i) => [
+			{ c: "vkCmdFillBuffer", dstBuffer: pf, dstOffset: 4 * i, size: 4, data: 0x100 + i },
+			{ c: "vkCmdPushConstants", layout: wpl, stageFlags: 0x20, offset: 0, size: 4, values: [i, 0, 0, 0] },
+			{ c: "vkCmdDispatch", groupCountX: 1, groupCountY: 1, groupCountZ: 1 },
+		];
+		cl.post({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: wpipe },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: wpl, firstSet: 0, descriptorSets: [wset], dynamicOffsets: [] },
+			...[0, 1, 2, 3, 4, 5].flatMap(step),
+		] });
+		let pv = null, perr = "";
+		try {
+			const r = (await cl.req({ op: "readBuffer", buffer: pf, offset: 0, size: 24 })).bin;
+			pv = new Uint32Array(r.buffer.slice(r.byteOffset, r.byteOffset + r.length));
+		} catch (e) {
+			perr = String(e?.message || e);
+		}
+		check(`${label} fills between push constant dispatches`, pv?.length === 6 && pv.every((v, i) => v === 0x100 + i), perr || `${pv?.join(",")}`);
 	}
 
 	// (e) depth test, indexed draws, a sampled texture uploaded with

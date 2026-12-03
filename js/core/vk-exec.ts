@@ -44,8 +44,20 @@ const NO_VARIANT_CHANGE = new Set([
 	"vkCmdBeginQuery", "vkCmdEndQuery",
 ]);
 
-function scanSize(cmds: any[]): number {
+/** the bytes vkCmdFillBuffer k writes in buffer b (VK_WHOLE_SIZE: whole words to its end) */
+function fillSize(b: any, k: any): number {
+	return isWhole(k.size) ? alignDown(b.size - (k.dstOffset || 0), 4) : k.size;
+}
+
+/**
+ * The upload space a submit's commands take. Every command's share is a
+ * multiple of ALIGN, so a command whose data is only 4-aligned leaves the
+ * next ALIGN-aligned one (push constants, helper parameters) the room it was
+ * counted for.
+ */
+function scanSize(c: Conn, cmds: any[]): number {
 	let n = 0;
+	const words = (bytes: number) => alignUp(bytes, ALIGN); // 4-aligned data
 	const len = (a: any) => (Array.isArray(a) ? a.length : 1);
 	for (const k of cmds) {
 		switch (k?.c) {
@@ -72,20 +84,24 @@ function scanSize(cmds: any[]): number {
 				n += ALIGN * 10; // partial render area clears
 				break;
 			case "vkCmdUpdateBuffer":
-				n += ((len(k.data) | 0) + 7) & ~3;
+				n += words(len(k.data) | 0);
 				break;
-			case "vkCmdFillBuffer":
-				if (k.data && !isWhole(k.size) && k.size > 0) n += (Math.min(k.size, MAX_UPLOAD) + 7) & ~3;
+			case "vkCmdFillBuffer": {
+				// a pattern (0 is a clear); encoding refuses what is not a buffer
+				const b = c.objs.get(k.dstBuffer);
+				const size = k.data && b?.t === "buffer" ? fillSize(b, k) : 0;
+				if (size > 0) n += words(Math.min(size, b.size, MAX_UPLOAD));
 				break;
+			}
 			case "vkCmdCopyQueryPoolResults":
-				n += 8;
+				n += words(8);
 				break;
 			case "vkCmdCopyBuffer":
 				n += ALIGN * len(k.regions);
 				break;
 		}
 	}
-	if (n > MAX_UPLOAD) throw new Error(`submit needs ${n} bytes of command data`);
+	if (n > MAX_UPLOAD) throw new VkDeviceLost(`submit needs ${n} bytes of command data`);
 	return n;
 }
 
@@ -177,7 +193,7 @@ class Exec {
 		this.cmds = cmds;
 		this.dev = c.dev;
 		this.enc = c.dev.createCommandEncoder({ label: "kwvk submit" });
-		this.up = new Upload(c, scanSize(cmds));
+		this.up = new Upload(c, scanSize(c, cmds));
 		this.pushBG = c.dev.createBindGroup({ layout: c.pushBGL, entries: [{ binding: 0, resource: { buffer: this.up.buf, offset: 0, size: 256 } }] });
 	}
 
@@ -1337,8 +1353,8 @@ class Exec {
 				this.outside();
 				const b = this.buffer(k.dstBuffer);
 				const off = k.dstOffset || 0;
-				const size = isWhole(k.size) ? alignDown(b.size - off, 4) : k.size;
-				if (!(off >= 0 && size >= 0 && off + size <= b.buf.size)) throw new Error("fill out of range");
+				const size = fillSize(b, k);
+				if (!(off >= 0 && size >= 0 && off + size <= b.size)) throw new Error("fill out of range");
 				if (!k.data) this.enc.clearBuffer(b.buf, off, size);
 				else {
 					const words = new Uint32Array(size >> 2).fill(k.data >>> 0);
