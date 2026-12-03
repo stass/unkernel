@@ -582,29 +582,41 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 // that answers single Range requests from a pattern image and records them.
 const KiB = 1024, CS = 256 * KiB;
 
-async function rangeServer(size: number, { fail, hold, bare }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined; bare?: boolean } = {}) {
+/**
+ * The image at /img; with `part`, also as objects /img-<i> of `part` bytes
+ * each (the last one shorter), whose ranges go to `partRanges` as [i,
+ * start, end) in the object.
+ */
+async function rangeServer(size: number, { fail, hold, bare, part }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined; bare?: boolean; part?: number } = {}) {
 	const img = new Uint8Array(size);
 	for (let i = 0; i < size; i++) img[i] = (i * 7 + (i >> 12)) & 255;
 	const ranges: Array<[number, number]> = [];
+	const partRanges: Array<[number, number, number]> = [];
 	const server = http.createServer(async (req, res) => {
+		const pm = part ? /^\/img-(\d+)$/.exec(req.url ?? "") : null;
+		const base = pm ? Number(pm[1]) * part! : 0;
+		if (base >= size || (!pm && req.url !== "/img")) { res.writeHead(404); res.end(); return; }
+		const obj = pm ? img.subarray(base, base + part!) : img, osize = obj.length;
 		const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
-		if (!m) { res.writeHead(200, { "content-length": size, etag: '"img"' }); res.end(img); return; }
-		const start = Number(m[1]), end = Math.min(size - 1, Number(m[2]));
-		ranges.push([start, end + 1]);
+		if (!m) { res.writeHead(200, { "content-length": osize, etag: '"img"' }); res.end(obj); return; }
+		const start = Number(m[1]), end = Math.min(osize - 1, Number(m[2]));
+		if (pm) partRanges.push([Number(pm[1]), start, Number(m[2]) + 1]);
+		else ranges.push([start, end + 1]);
 		if (fail?.(start, end + 1)) { res.writeHead(500); res.end(); return; }
 		// bare: a cross-origin response that exposes no headers (Vercel Blob's).
 		res.writeHead(206, bare ? { "content-length": end - start + 1 } :
-			{ "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1, etag: '"img"' });
+			{ "content-range": `bytes ${start}-${end}/${osize}`, "content-length": end - start + 1, etag: pm ? `"img-${pm[1]}"` : '"img"' });
 		const wait = hold?.(start, end + 1);
 		if (wait) {
-			res.write(img.subarray(start, start + CS));
+			res.write(obj.subarray(start, start + CS));
 			await wait;
-			res.end(img.subarray(start + CS, end + 1));
-		} else res.end(img.subarray(start, end + 1));
+			res.end(obj.subarray(start + CS, end + 1));
+		} else res.end(obj.subarray(start, end + 1));
 	});
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
 	const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/img`;
-	return { img, ranges, url, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
+	const parts = part ? Array.from({ length: Math.ceil(size / part) }, (_, i) => ({ url: `${url}-${i}`, size: Math.min(part, size - i * part) })) : [];
+	return { img, ranges, partRanges, parts, url, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }
 
 /** Until no fetch is in flight (a read-ahead may still run after the reads). */
@@ -680,6 +692,8 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		const b = await HttpBase.open(s.url, { prefetch: false });
 		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
 		await b.read(5 * CS, 4096);   // chunk 5: lazy, after chunk 4: read-ahead of chunks 6-9, held after chunk 6
+		// The read-ahead is sent after the read's own request: wait for it to arrive.
+		for (let i = 0; i < 400 && !s.ranges.some(([a]) => a === 6 * CS); i++) await new Promise((r) => setTimeout(r, 5));
 		assert.deepEqual(s.ranges.at(-1), [6 * CS, 10 * CS]);
 		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
 		assert.deepEqual(r6, s.img.subarray(6 * CS, 6 * CS + 4096));
@@ -730,6 +744,61 @@ test("HttpBase size: a response that disagrees with the caller's size fails", as
 	} finally {
 		await bare.close();
 		await full.close();
+	}
+});
+
+// HttpBaseOptions.parts: an image published as several objects (a store
+// whose CDN caches no object over a size limit) reads as one disk.
+test("HttpBase parts: the parts read as one image; a read across a boundary is a request to each, none past its part", async () => {
+	const part = 8 * CS, size = 2 * part + 5 * CS + 1000;
+	for (const bare of [true, false]) {
+		const s = await rangeServer(size, { bare, part });
+		try {
+			const inPart = () => {
+				for (const [i, a, e] of s.partRanges) assert.ok(a < e && e <= s.parts[i]!.size, `part ${i}: ${a}-${e}`);
+			};
+			const b = await HttpBase.open(s.parts[0]!.url, { parts: s.parts, prefetch: false, readAhead: false });
+			assert.equal(b.size, size);
+			assert.equal(b.identity, s.parts.map((p) => `${p.url} ${p.size}`).join(" "));
+			assert.deepEqual(await b.read(part - 1000, 3000), s.img.subarray(part - 1000, part + 2000));
+			assert.deepEqual(s.partRanges.slice(1), [[0, part - CS, part], [1, 0, CS]]);
+			assert.deepEqual(await b.read(size - 10, 10), s.img.subarray(size - 10));
+			inPart();
+			// Read-ahead, a prefetch and the background tier across the boundaries.
+			const c = await HttpBase.open(s.parts[0]!.url, { parts: s.parts, size, strict: true, prefetch: part + 2 * CS, background: 2 * part + 3 * CS });
+			while (c.stats.prefetchState === "running") await new Promise((r) => setTimeout(r, 5));
+			assert.equal(c.stats.prefetchState, "done");
+			assert.equal(c.stats.prefetchBytes, part + CS);   // chunk 0 came with open()
+			await readSeq(c, s.img, part + 3 * CS, size, 300 * KiB);
+			await settled(c);
+			await readSeq(c, s.img, 0, size, 200 * KiB);
+			assert.equal(c.stats.backgroundState, "done");
+			inPart();
+			assert.equal(s.ranges.length, 0);
+		} finally {
+			await s.close();
+		}
+	}
+});
+
+test("HttpBase parts: a list that does not describe the image is refused, and a part shorter than listed fails its reads", async () => {
+	const part = 4 * CS, size = part + 3 * CS;
+	const s = await rangeServer(size, { bare: true, part });
+	try {
+		const p0 = s.parts[0]!, p1 = s.parts[1]!, u = p0.url;
+		await assert.rejects(HttpBase.open(u, { parts: [] }), /parts/);
+		await assert.rejects(HttpBase.open(p1.url, { parts: s.parts }), /parts/);
+		await assert.rejects(HttpBase.open(u, { parts: s.parts, size: size + 1 }), /parts/);
+		await assert.rejects(HttpBase.open(u, { parts: [{ url: u, size: part - 1 }, p1] }), /parts/);
+		await assert.rejects(HttpBase.open(u, { parts: [p0, { url: p1.url, size: 0 }] }), /parts/);
+		// Listed one chunk longer than the object: the probe passes, the tail fails.
+		const b = await HttpBase.open(u, { parts: [p0, { url: p1.url, size: p1.size + CS }], prefetch: false, readAhead: false });
+		await assert.rejects(Promise.resolve(b.read(size + 10, 10)), /short range read/);
+		// Part 0 listed longer than it is: its first chunk still arrives, a later range is short.
+		const c = await HttpBase.open(u, { parts: [{ url: u, size: part + CS }, p1], prefetch: false, readAhead: false });
+		await assert.rejects(Promise.resolve(c.read(part + 10, 10)), /short range read/);
+	} finally {
+		await s.close();
 	}
 });
 

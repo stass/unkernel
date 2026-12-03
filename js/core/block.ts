@@ -1025,6 +1025,17 @@ export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader 
 	return { size: n, prefetch, background: bg > prefetch ? bg : 0, distro: str(head.subarray(32, 64)), image: str(head.subarray(64, 128)) };
 }
 
+/** HttpBaseOptions.parts against open()'s `url`, `chunkSize` and `size`: the image's size. */
+function checkParts(url: string, parts: readonly HttpPart[], chunkSize: number, size: number | undefined): number {
+	let sum = 0;
+	const bad = parts[0]?.url !== url || parts.some((p, i) =>
+		typeof p.url !== "string" || !Number.isSafeInteger(p.size) || p.size <= 0 ||
+		(i < parts.length - 1 && p.size % chunkSize !== 0) || !Number.isSafeInteger(sum += p.size));
+	if (bad || (size !== undefined && sum !== size))
+		throw new Error(`${url}: bad parts (${parts.length}, ${sum} bytes${size !== undefined ? ` for ${size}` : ""})`);
+	return sum;
+}
+
 export interface HttpBaseOptions {
 	/** Fetch granularity (power of two), default 256 KiB. */
 	chunkSize?: number;
@@ -1079,8 +1090,27 @@ export interface HttpBaseOptions {
 	 * hash), and the identity is the URL and the size.
 	 */
 	size?: number;
+	/**
+	 * The image as several objects, one after the other (a store whose CDN
+	 * caches no object over a size limit, such as Vercel Blob's 512 MB):
+	 * each part's URL and size, the first part's URL the one open() is
+	 * given, every size but the last a multiple of `chunkSize`, and `size`,
+	 * if given, their sum. No request spans two parts, and none reaches past
+	 * its part's size. A part is held to its size like an image opened with
+	 * `size` (a readable Content-Range must agree, else the length asked
+	 * for), and never to a validator: each part has its own, so the URLs
+	 * must name the content (a hash), and the identity is the URLs and the
+	 * sizes.
+	 */
+	parts?: readonly HttpPart[];
 	/** Host diagnostics (a failed prefetch); default console.warn. */
 	log?: (msg: string) => void;
+}
+
+/** A part of an image published as several objects (HttpBaseOptions.parts). */
+export interface HttpPart {
+	url: string;
+	size: number;
 }
 
 /** What an HttpBase fetched (HttpBase.stats). */
@@ -1124,6 +1154,8 @@ export class HttpBase implements DiskBase {
 	/** The distro header of the image, if it has one. */
 	header: DistroHeader | null = null;
 	log: (msg: string) => void = (m) => console.warn(m);
+	/** The objects the image is in, in order: each one's URL, first byte and size (one: the image at `url`). */
+	#parts: Array<{ url: string; off: number; size: number }> = [];
 
 	/**
 	 * Open the image: one Range request for its first chunk, which tells the
@@ -1131,27 +1163,34 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, prefetch, background, size, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, prefetch, background, size, parts, log }: HttpBaseOptions = {}): Promise<HttpBase> {
 		if (size !== undefined && !(Number.isSafeInteger(size) && size > 0)) throw new Error(`${url}: bad size ${size}`);
+		if (parts) size = checkParts(url, parts, chunkSize, size);
+		// What the probe reads: the first part, or the image.
+		const size0 = parts ? parts[0]!.size : size;
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
 		const total = totalOf(r);
-		if (r.status !== 206 || (total === undefined && size === undefined) || (size !== undefined && total !== undefined && total !== size)) {
+		if (r.status !== 206 || (total === undefined && size0 === undefined) || (size0 !== undefined && total !== undefined && total !== size0)) {
 			void r.body?.cancel().catch(() => {});
-			throw new Error(r.status === 206 && total !== undefined ? `${url}: size ${total}, not ${size}` : `${url}: server does not support Range requests`);
+			throw new Error(r.status === 206 && total !== undefined ? `${url}: size ${total}, not ${size0}` : `${url}: server does not support Range requests`);
 		}
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
 		b.size = size ?? total!;
-		if (size !== undefined && head.length !== Math.min(chunkSize, size))
-			throw new Error(`${url}: ${head.length} bytes for range 0-${chunkSize - 1}: short, or not of size ${size}`);
+		if (size0 !== undefined && head.length !== Math.min(chunkSize, size0))
+			throw new Error(`${url}: ${head.length} bytes for range 0-${chunkSize - 1}: short, or not of size ${size0}`);
 		b.#sized = size !== undefined;
 		if (log) b.log = log;
-		const validator = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		b.identity = b.#sized && !validator ? `${url} ${b.size}` : `${url} ${b.size} ${validator}`;
+		// Parts: no validator (each part has its own); their URLs name the content.
+		const validator = parts ? "" : r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
+		let off = 0;
+		b.#parts = (parts ?? [{ url, size: b.size }]).map((p) => ({ url: p.url, off: (off += p.size) - p.size, size: p.size }));
+		b.identity = parts ? parts.map((p) => `${p.url} ${p.size}`).join(" ")
+			: b.#sized && !validator ? `${url} ${b.size}` : `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
 		b.chunkSize = chunkSize;
@@ -1185,7 +1224,7 @@ export class HttpBase implements DiskBase {
 			w.go();
 		}
 		const waits: Promise<void>[] = [];
-		let runStart = -1, miss = -1;
+		let runStart = -1, runLimit = 0, miss = -1;
 		const flushRun = (end: number) => {
 			if (runStart >= 0) waits.push(this.#fetchRun(runStart, end));
 			runStart = -1;
@@ -1194,9 +1233,12 @@ export class HttpBase implements DiskBase {
 			if (this.chunks.has(c)) { flushRun(c); continue; }
 			const p = this.pending.get(c);
 			if (p) { flushRun(c); waits.push(p); continue; }
-			if (runStart < 0) runStart = c;
+			if (runStart < 0) {
+				runStart = c;
+				runLimit = Math.min(c + this.maxChunks, this.#partEnd(c));
+			}
 			if (miss < 0) miss = c;
-			if (c - runStart + 1 >= this.maxChunks) flushRun(c + 1);
+			if (c + 1 >= runLimit) flushRun(c + 1);
 		}
 		flushRun(c1 + 1);
 		if (this.#aheadMax) this.#readAhead(miss, c1);
@@ -1220,12 +1262,19 @@ export class HttpBase implements DiskBase {
 		});
 	}
 
-	/** Check a response against the image open() saw: its size (`total`, if known) and, if given, its validator. */
-	#check(r: Response, total: number | undefined, what: string, validator: string | null = this.validator): void {
+	/** Check a response against the image (or part, of size `size`) open() saw: its size (`total`, if known) and, if given, its validator. */
+	#check(r: Response, total: number | undefined, size: number, what: string, validator: string | null = this.validator): void {
 		const v = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
-		if ((total === undefined || total === this.size) && !(validator && v && v !== validator)) return;
+		if ((total === undefined || total === size) && !(validator && v && v !== validator)) return;
 		void r.body?.cancel().catch(() => {});
-		throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total ?? "?"}, ${v || "no validator"}; opened as ${this.size}, ${validator || "no validator"})`);
+		throw new Error(`${this.url}: ${what}: the image changed since it was opened (size ${total ?? "?"}, ${v || "no validator"}; opened as ${size}, ${validator || "no validator"})`);
+	}
+
+	/** The first chunk after the part that holds chunk c (the chunk count, past the last). */
+	#partEnd(c: number): number {
+		const at = c * this.chunkSize;
+		for (const p of this.#parts) if (at < p.off + p.size) return Math.ceil((p.off + p.size) / this.chunkSize);
+		return Math.ceil(this.size / this.chunkSize);
 	}
 
 	/** The validator open() saw ("" if the server sends none). */
@@ -1239,27 +1288,32 @@ export class HttpBase implements DiskBase {
 	}
 
 	/**
-	 * Fetch a part of the image, from the browser's HTTP cache if it has it,
-	 * without asking the server again: open() already did, and `ok` holds
-	 * the response to that validator (#check). A cached copy that fails (it
-	 * is of another build of the image) is fetched again from the server.
-	 * Without a validator nothing could tell a stale copy, so the cache
-	 * mode is the browser's default.
+	 * Fetch bytes [from, to) of the image (null: all of it, in a plain GET),
+	 * all in one part (HttpBaseOptions.parts), from the browser's HTTP cache
+	 * if it has them, without asking the server again: open() already did,
+	 * and `ok` holds the response to that validator (#check; `size`: the
+	 * object's). A cached copy that fails (it is of another build of the
+	 * image) is fetched again from the server. Without a validator nothing
+	 * could tell a stale copy, so the cache mode is the browser's default.
 	 */
-	async #get(headers: Record<string, string> | undefined, ok: (r: Response) => void): Promise<Response> {
-		const init: RequestInit = headers ? { headers } : {};
+	async #get(range: [number, number] | null, ok: (r: Response, size: number) => void): Promise<Response> {
+		const p = range ? this.#parts.find((q) => range[0] < q.off + q.size) : this.#parts.length === 1 ? this.#parts[0] : undefined;
+		if (!p || (range && !(range[0] < range[1] && range[1] <= p.off + p.size)))
+			throw new Error(`${this.url}: range ${range} is not in one part`);
+		const init: RequestInit = range ? { headers: { range: `bytes=${range[0] - p.off}-${range[1] - 1 - p.off}` } } : {};
+		const check = (r: Response) => ok(r, p.size);
 		if (!this.#seen) {
-			const r = await fetch(this.url, init);
-			ok(r);
+			const r = await fetch(p.url, init);
+			check(r);
 			return r;
 		}
-		const cached = await fetch(this.url, { ...init, cache: "force-cache" });
+		const cached = await fetch(p.url, { ...init, cache: "force-cache" });
 		try {
-			ok(cached);
+			check(cached);
 			return cached;
 		} catch {}
-		const r = await fetch(this.url, { ...init, cache: "reload" });
-		ok(r);
+		const r = await fetch(p.url, { ...init, cache: "reload" });
+		check(r);
 		return r;
 	}
 
@@ -1274,7 +1328,8 @@ export class HttpBase implements DiskBase {
 	 * way starts a window after the read (or, when the reader caught up with
 	 * the last window, a window twice its size); a read halfway into the last
 	 * window asks for the next one, twice its size. A window stops before a
-	 * chunk that is here or on its way, and at the end of the image.
+	 * chunk that is here or on its way, and at the end of its part
+	 * (HttpBaseOptions.parts).
 	 */
 	#readAhead(miss: number, last: number): void {
 		const max = this.#aheadMax;
@@ -1286,7 +1341,7 @@ export class HttpBase implements DiskBase {
 			win = Math.min(max, this.#aheadWin * 2);
 			from = this.#aheadEnd;
 		} else return;
-		const n = Math.ceil(this.size / this.chunkSize);
+		const n = this.#partEnd(from);
 		let to = from;
 		while (to < n && to - from < win && !this.chunks.has(to) && !this.pending.has(to)) to++;
 		if (to === from) return;
@@ -1327,10 +1382,10 @@ export class HttpBase implements DiskBase {
 			this.stats.requests++;
 			if (ahead) this.stats.aheadRequests++;
 			else this.stats.lazyRequests++;
-			const r = await this.#get({ range: `bytes=${start}-${end - 1}` }, (r) => {
+			const r = await this.#get([start, end], (r, size) => {
 				if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
-				if (this.validator !== null || this.#seen)
-					this.#check(r, this.#total(r), what, this.validator ?? this.#seen);
+				if (this.validator !== null || this.#seen || this.#sized)
+					this.#check(r, this.#total(r), size, what, this.validator ?? this.#seen);
 			});
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
@@ -1377,8 +1432,8 @@ export class HttpBase implements DiskBase {
 	}
 
 	/**
-	 * The boot prefetch: [0, n) in one streamed request (#stream; n = size: a
-	 * plain GET of the whole image). A failure leaves its chunks to lazy
+	 * The boot prefetch: [0, n) in one streamed request per part (#stream;
+	 * n = size of an image in one object: a plain GET of the whole image). A failure leaves its chunks to lazy
 	 * reads. The promise settles when it is over, and never rejects.
 	 */
 	#prefetch(n: number, validator: string): Promise<void> {
@@ -1422,8 +1477,10 @@ export class HttpBase implements DiskBase {
 	}
 
 	/**
-	 * Fetch [start, end) in one request, streamed: each chunk is kept as soon
-	 * as its bytes are in, and reads of a chunk not in yet wait for it. The
+	 * Fetch [start, end) in one request (one per part, one after the
+	 * other: a later part's chunks wait for it only once its request
+	 * starts), streamed: each chunk is kept as soon as its bytes are in,
+	 * and reads of a chunk not in yet wait for it. The
 	 * request starts at the first chunk not here and ends after the last one
 	 * (nothing missing: no request); chunks in between that are here or on
 	 * their way are left as they are. [0, size): a plain GET (no Range
@@ -1433,7 +1490,13 @@ export class HttpBase implements DiskBase {
 	 * arrive without data, so their reads fall back to lazy ranges.
 	 */
 	async #stream(start: number, end: number, validator: string, what: string, count: (n: number) => void): Promise<void> {
-		const cs = this.chunkSize, whole = start === 0 && end >= this.size;
+		const cs = this.chunkSize, whole = start === 0 && end >= this.size && this.#parts.length === 1;
+		// One request per part.
+		const cut = this.#partEnd(Math.floor(start / cs)) * cs;
+		if (!whole && cut < Math.min(end, this.size)) {
+			await this.#stream(start, cut, validator, what, count);
+			return this.#stream(cut, end, validator, what, count);
+		}
 		let c0 = Math.floor(start / cs), c1 = Math.ceil(Math.min(end, this.size) / cs);
 		if (!whole) {
 			while (c0 < c1 && (this.chunks.has(c0) || this.pending.has(c0))) c0++;
@@ -1457,14 +1520,14 @@ export class HttpBase implements DiskBase {
 		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
 			this.stats.requests++;
-			const r = await this.#get(whole ? undefined : { range: `bytes=${from}-${to - 1}` }, (r) => {
+			const r = await this.#get(whole ? null : [from, to], (r, size) => {
 				if (whole) {
 					if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
 					const len = r.headers.get("content-encoding") ? null : r.headers.get("content-length");
-					this.#check(r, len === null ? undefined : Number(len), "GET", validator);
+					this.#check(r, len === null ? undefined : Number(len), size, "GET", validator);
 				} else {
 					if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-					this.#check(r, this.#total(r), `${what} ${from}-${to - 1}`, validator);
+					this.#check(r, this.#total(r), size, `${what} ${from}-${to - 1}`, validator);
 				}
 			});
 			if (!r.body) throw new Error("no response body");

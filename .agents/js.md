@@ -2060,11 +2060,22 @@ parts that are easy to get wrong.
   are held to their length, and with no readable ETag either the identity
   is the URL and the size: the URL must name the content (a hash), since
   nothing tells another image of the same size. Tests: `test/block.test.ts` ("HttpBase size").
+- `HttpBase` `parts` (the `http` spec's `parts`, `url` the first part's):
+  the image as several objects, for a store whose CDN caches no object
+  over a size limit (Vercel Blob: 512 MB). Each part's size but the last
+  is a multiple of `chunkSize` and the sizes sum to `size`; `open()`
+  refuses a list that does not. Every request (lazy, read-ahead,
+  prefetch, background) stops at a part's end, so a read across a
+  boundary is one request to each part, and `#get()` refuses a range
+  outside one part. A part is held to its size as with `size`, never to a
+  validator (each part has its own), so the URLs must name the content;
+  the identity is the URLs and sizes. Tests: `test/block.test.ts`
+  ("HttpBase parts").
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request
   for `[0, prefetch)`, a plain GET without Range when it is the whole
-  image. Each chunk is kept as its bytes arrive; a read inside the window
+  image (with `parts`, one range per part, one after the other). Each chunk is kept as its bytes arrive; a read inside the window
   waits for them, a read after it is a lazy range. The response is
   checked for size and validator, strict or not; a failure leaves the
   missing chunks to lazy ranges. `stats` (`HttpBaseStats`, also on
