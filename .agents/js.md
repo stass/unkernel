@@ -2075,10 +2075,24 @@ parts that are easy to get wrong.
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request
   for `[0, prefetch)`, a plain GET without Range when it is the whole
-  image (with `parts`, one range per part, one after the other). Each chunk is kept as its bytes arrive; a read inside the window
+  image (with `parts`, one range per part, one after the other; all
+  parts' chunks are on their way from the start, so a read in a later
+  part waits for its request). Each chunk is kept as its bytes arrive; a read inside the window
   waits for them, a read after it is a lazy range. The response is
   checked for size and validator, strict or not; a failure leaves the
-  missing chunks to lazy ranges. `stats` (`HttpBaseStats`, also on
+  missing chunks to lazy ranges. Or a list of `[offset, length]` byte
+  ranges (a warm set recorded from a boot, for an image whose boot
+  reads are scattered; the caller bounds it): all their chunks are on
+  their way at once, fetched in streamed pieces of contiguous chunks not
+  here, at most `maxRequest` bytes and none spanning two parts, in the
+  list's order, `PREFETCH_PARALLEL` (4) at a time, except that a read of
+  a chunk whose piece has not started moves that piece to the front (so
+  it waits for the pieces in flight at most); a failed piece leaves its chunks
+  to lazy ranges and the others go on; a range outside the image makes
+  `open()` throw; no background tier. Why: the FreeBSD desktop image
+  (freebsd-unkernel) reads about 200 chunks scattered over 742 MiB
+  before its first terminal. Tests: `test/block.test.ts` ("HttpBase
+  prefetch list"). `stats` (`HttpBaseStats`, also on
   `BaseDisk` and `DistroDisk`): requests, bytes, lazy requests, the
   prefetch's size, bytes and state.
 - `HttpBase` `readAhead` (default 4 MiB; 0 or `false` turns it off; not

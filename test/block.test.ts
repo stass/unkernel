@@ -13,7 +13,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { CowDisk, HttpBase, PREFETCH_PARALLEL, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
@@ -619,6 +619,15 @@ async function rangeServer(size: number, { fail, hold, bare, part }: { fail?: (s
 	return { img, ranges, partRanges, parts, url, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }
 
+/** Until `cond` holds (at most 5 s). */
+async function until(cond: () => boolean) {
+	const t0 = Date.now();
+	while (!cond()) {
+		assert.ok(Date.now() - t0 < 5000, `timed out: ${cond}`);
+		await new Promise((r) => setTimeout(r, 5));
+	}
+}
+
 /** Until no fetch is in flight (a read-ahead may still run after the reads). */
 async function settled(b: HttpBase) {
 	while (b.pending.size) await Promise.allSettled([...b.pending.values()]);
@@ -798,6 +807,121 @@ test("HttpBase parts: a list that does not describe the image is refused, and a 
 		const c = await HttpBase.open(u, { parts: [{ url: u, size: part + CS }, p1], prefetch: false, readAhead: false });
 		await assert.rejects(Promise.resolve(c.read(part + 10, 10)), /short range read/);
 	} finally {
+		await s.close();
+	}
+});
+
+test("HttpBase parts: a prefetch over several parts claims all its chunks at once, so a read in a later part waits for its request", async () => {
+	const part = 8 * CS;
+	let release!: () => void;
+	const gate = new Promise<void>((r) => (release = r));
+	// Hold part 0's prefetch request (part 0 from chunk 1; the probe is chunk 0).
+	const s = await rangeServer(3 * part, { part, hold: (start) => (start === CS ? gate : undefined) });
+	try {
+		const b = await HttpBase.open(s.parts[0]!.url, { parts: s.parts, prefetch: part + 2 * CS, readAhead: false });
+		const r = b.read(part + CS, 100);
+		await new Promise((res) => setTimeout(res, 200));
+		assert.equal(b.stats.lazyRequests, 0, "a read in part 1 asked for its chunk itself");
+		release();
+		assert.deepEqual(await r, s.img.subarray(part + CS, part + CS + 100));
+		while (b.stats.prefetchState === "running") await new Promise((res) => setTimeout(res, 5));
+		assert.equal(b.stats.prefetchState, "done");
+		assert.equal(b.stats.lazyRequests, 0);
+		assert.deepEqual(s.partRanges.slice(1), [[0, CS, part], [1, 0, 2 * CS]]);
+	} finally {
+		release();
+		await s.close();
+	}
+});
+
+test("HttpBase prefetch list: the ranges' chunks are claimed at once and come in pieces, a few at a time, in the list's order", async () => {
+	const part = 8 * CS, size = 3 * part;
+	let release!: () => void, n = 0;
+	const gate = new Promise<void>((r) => (release = r));
+	// Every request after the probe waits for the gate.
+	const s = await rangeServer(size, { part, hold: () => (n++ > 0 ? gate : undefined) });
+	try {
+		// Pieces (maxRequest: 2 chunks; a part ends at chunk 16): chunks 9-10,
+		// 11-12, 14-15, 16-17, 3-4, 5; chunk 10 again and chunk 0 (here
+		// since open) are no request. The server holds a response after its
+		// first chunk, so the first four pieces are all in flight.
+		const list: Array<[number, number]> = [[part + CS, 4 * CS], [2 * part - 2 * CS, 4 * CS], [3 * CS + 5, 2 * CS], [part + 2 * CS, CS], [5, 5]];
+		const b = await HttpBase.open(s.parts[0]!.url, { parts: s.parts, prefetch: list, maxRequest: 2 * CS, readAhead: false });
+		assert.equal(b.stats.prefetch, 11 * CS);
+		assert.equal(b.stats.prefetchState, "running");
+		const reads = [b.read(3 * CS, 100), b.read(part + CS, 2 * CS), b.read(2 * part - 10, 20)];
+		await until(() => s.partRanges.length === 1 + PREFETCH_PARALLEL);
+		await new Promise((res) => setTimeout(res, 100));
+		const key = (r: readonly number[]) => r.join(" ");
+		assert.deepEqual(s.partRanges.slice(1).map(key).sort(),
+			[[1, CS, 3 * CS], [1, 3 * CS, 5 * CS], [1, 6 * CS, part], [2, 0, 2 * CS]].map(key).sort());
+		assert.equal(b.stats.lazyRequests, 0);
+		release();
+		assert.deepEqual(await reads[0], s.img.subarray(3 * CS, 3 * CS + 100));
+		assert.deepEqual(await reads[1], s.img.subarray(part + CS, part + 3 * CS));
+		assert.deepEqual(await reads[2], s.img.subarray(2 * part - 10, 2 * part + 10));
+		while (b.stats.prefetchState === "running") await new Promise((res) => setTimeout(res, 5));
+		assert.equal(b.stats.prefetchState, "done");
+		assert.equal(b.stats.prefetchBytes, 11 * CS);
+		assert.equal(b.stats.lazyRequests, 0);
+		assert.deepEqual(s.partRanges.slice(5).map(key).sort(), [[0, 3 * CS, 5 * CS], [0, 5 * CS, 6 * CS]].map(key).sort());
+		assert.equal(s.partRanges.length, 7);
+		assert.equal(s.ranges.length, 0);
+	} finally {
+		release();
+		await s.close();
+	}
+});
+
+test("HttpBase prefetch list: a range outside the image is refused; a failed piece leaves its chunks to lazy reads", async () => {
+	const size = 16 * CS;
+	// The piece's request fails twice (#get tries a cached copy, then the server).
+	let fails = 0;
+	const s = await rangeServer(size, { fail: (start) => start === 3 * CS && fails++ < 2 });
+	const log: string[] = [];
+	try {
+		for (const bad of [[[size - 10, 11]], [[-1, 5]], [[0, 0]], [[1.5, 2]], [["0", 1]], [[1, 2, 3]], [5]])
+			await assert.rejects(HttpBase.open(s.url, { prefetch: bad as unknown as Array<[number, number]> }), /bad prefetch list/);
+		const b = await HttpBase.open(s.url, { prefetch: [[3 * CS, 2 * CS], [8 * CS, CS]], readAhead: false, log: (m) => log.push(m) });
+		while (b.stats.prefetchState === "running") await new Promise((res) => setTimeout(res, 5));
+		assert.equal(b.stats.prefetchState, "failed");
+		assert.match(log.join("\n"), /prefetch 786432-1310719 failed/);
+		assert.deepEqual(await b.read(3 * CS, 2 * CS), s.img.subarray(3 * CS, 5 * CS));
+		assert.deepEqual(await b.read(8 * CS, 10), s.img.subarray(8 * CS, 8 * CS + 10));
+		assert.equal(b.stats.lazyRequests, 1);
+	} finally {
+		await s.close();
+	}
+});
+
+test("HttpBase prefetch list: a read of a chunk whose piece has not started moves it first; overlaps are fetched once", async () => {
+	const size = 32 * CS;
+	let first!: () => void, rest!: () => void;
+	const gate1 = new Promise<void>((r) => (first = r)), gate2 = new Promise<void>((r) => (rest = r));
+	// Pieces (maxRequest: 2 chunks) 2-3, 4-5, 6-7, 8-9 hold the workers;
+	// 10-11 and 20-21 wait; chunks 9 and 3 again are no request. Releasing
+	// piece 2-3 frees one worker, which takes the piece a read asked for.
+	const s = await rangeServer(size, { hold: (start) => (start === 2 * CS ? gate1 : start < 10 * CS && start > 0 ? gate2 : undefined) });
+	try {
+		const c = await HttpBase.open(s.url, { prefetch: [[2 * CS, 8 * CS], [9 * CS, 3 * CS], [20 * CS, 2 * CS], [3 * CS, CS]], maxRequest: 2 * CS, readAhead: false });
+		const n = 1;
+		assert.equal(c.stats.prefetch, 12 * CS);
+		await until(() => s.ranges.length === n + PREFETCH_PARALLEL);
+		const r = c.read(20 * CS + 5, 10);
+		first();
+		await until(() => s.ranges.length > n + PREFETCH_PARALLEL);
+		assert.deepEqual(s.ranges[n + PREFETCH_PARALLEL], [20 * CS, 22 * CS]);
+		assert.deepEqual(await r, s.img.subarray(20 * CS + 5, 20 * CS + 15));
+		rest();
+		while (c.stats.prefetchState === "running") await new Promise((res) => setTimeout(res, 5));
+		assert.equal(c.stats.prefetchState, "done");
+		assert.equal(c.stats.prefetchBytes, c.stats.prefetch);
+		assert.equal(c.stats.lazyRequests, 0);
+		assert.deepEqual(s.ranges.slice(n).map((x) => x.join(" ")).sort(),
+			[[2, 4], [4, 6], [6, 8], [8, 10], [10, 12], [20, 22]].map(([x, y]) => `${x! * CS} ${y! * CS}`).sort());
+	} finally {
+		first();
+		rest();
 		await s.close();
 	}
 });

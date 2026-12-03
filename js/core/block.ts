@@ -1025,6 +1025,23 @@ export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader 
 	return { size: n, prefetch, background: bg > prefetch ? bg : 0, distro: str(head.subarray(32, 64)), image: str(head.subarray(64, 128)) };
 }
 
+/**
+ * A list HttpBaseOptions.prefetch, copied: each entry an [offset, length]
+ * of integers inside the image of `size` (length > 0); else it throws.
+ */
+function checkPrefetch(url: string, list: readonly PrefetchRange[], size: number): Array<[number, number]> {
+	const out: Array<[number, number]> = [];
+	for (let i = 0; i < list.length; i++) {
+		const r: unknown = list[i];
+		const [off, len] = Array.isArray(r) && r.length === 2 ? r as unknown[] : [];
+		if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || (off as number) < 0 || (len as number) <= 0 ||
+			(len as number) > size - (off as number))
+			throw new Error(`${url}: bad prefetch list`);
+		out.push([off as number, len as number]);
+	}
+	return out;
+}
+
 /** HttpBaseOptions.parts against open()'s `url`, `chunkSize` and `size`: the image's size. */
 function checkParts(url: string, parts: readonly HttpPart[], chunkSize: number, size: number | undefined): number {
 	let sum = 0;
@@ -1066,8 +1083,20 @@ export interface HttpBaseOptions {
 	 * making their own requests; reads after it are lazy ranges, and so is
 	 * everything if it fails. Default: what the image's distro header says
 	 * (distro.ts), else nothing; false: nothing.
+	 *
+	 * Or a list of [offset, length] byte ranges in the image, the chunks a
+	 * boot reads wherever they are (a warm set recorded from a boot), in
+	 * the order to fetch them: all their chunks are on their way at once
+	 * (a read of one waits for it, never asks for it again), and come in
+	 * streamed requests of at most `maxRequest` bytes, none spanning two
+	 * parts and each only of chunks not here, PREFETCH_PARALLEL at a time
+	 * in the list's order, except that a read of a chunk whose request has
+	 * not started moves that request to the front. A failed
+	 * request leaves its chunks to lazy ranges, and the rest go on. Ranges
+	 * may overlap; one outside the image makes open() throw. The caller
+	 * bounds the list (its length and bytes). It takes no background tier.
 	 */
-	prefetch?: number | false;
+	prefetch?: number | false | readonly PrefetchRange[];
 	/**
 	 * Then fetch [prefetch, background) in the background (the warm set:
 	 * the files of a command a user may run next, Debian's apt): once the
@@ -1106,6 +1135,15 @@ export interface HttpBaseOptions {
 	/** Host diagnostics (a failed prefetch); default console.warn. */
 	log?: (msg: string) => void;
 }
+
+/** An [offset, length] byte range of the image to prefetch (HttpBaseOptions.prefetch). */
+export type PrefetchRange = readonly [number, number];
+
+/** A piece of a list prefetch: chunks [c0, c1) of one part and the settle functions of those it claimed. */
+interface PrefetchPiece { c0: number; c1: number; settle: Map<number, () => void> }
+
+/** A list prefetch's requests in flight at once (HttpBaseOptions.prefetch). */
+export const PREFETCH_PARALLEL = 4;
 
 /** A part of an image published as several objects (HttpBaseOptions.parts). */
 export interface HttpPart {
@@ -1207,7 +1245,11 @@ export class HttpBase implements DiskBase {
 			b.chunks.set(0, c0);
 		}
 		b.header = readDistroHeader(head, b.size);
-		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, prefetch ?? b.header?.prefetch ?? 0));
+		if (Array.isArray(prefetch)) {
+			void b.#prefetchList(checkPrefetch(url, prefetch as readonly PrefetchRange[], b.size), validator);
+			return b;
+		}
+		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, (prefetch as number | undefined) ?? b.header?.prefetch ?? 0));
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
 		const bg = background === false || (prefetch === false && background === undefined) ? 0
 			: Math.min(b.size, Math.max(0, background ?? b.header?.background ?? 0));
@@ -1232,7 +1274,12 @@ export class HttpBase implements DiskBase {
 		for (let c = c0; c <= c1; c++) {
 			if (this.chunks.has(c)) { flushRun(c); continue; }
 			const p = this.pending.get(c);
-			if (p) { flushRun(c); waits.push(p); continue; }
+			if (p) {
+				flushRun(c);
+				waits.push(p);
+				if (this.#queued.size) this.#promote(c);
+				continue;
+			}
 			if (runStart < 0) {
 				runStart = c;
 				runLimit = Math.min(c + this.maxChunks, this.#partEnd(c));
@@ -1476,47 +1523,139 @@ export class HttpBase implements DiskBase {
 		}
 	}
 
+	/** The list prefetch's pieces not started yet, in order, and each one's chunks -> it (#prefetchList). */
+	#queue: PrefetchPiece[] = [];
+	#queued: Map<number, PrefetchPiece> = new Map();
+
 	/**
-	 * Fetch [start, end) in one request (one per part, one after the
-	 * other: a later part's chunks wait for it only once its request
-	 * starts), streamed: each chunk is kept as soon as its bytes are in,
-	 * and reads of a chunk not in yet wait for it. The
-	 * request starts at the first chunk not here and ends after the last one
-	 * (nothing missing: no request); chunks in between that are here or on
-	 * their way are left as they are. [0, size): a plain GET (no Range
-	 * header). Every response is checked like a lazy range (size, and the
-	 * validator whether strict or not: a cached copy of another image must
-	 * not mix in). A failure rejects and settles the chunks that did not
+	 * The list prefetch (HttpBaseOptions.prefetch): the list's chunks that
+	 * are neither here nor on their way are claimed (#claim) at once, in
+	 * pieces of contiguous chunks (at most maxChunks, in one part); the
+	 * pieces then go PREFETCH_PARALLEL at a time, in the list's order
+	 * (#pull), except that a read of a chunk in a piece not started yet
+	 * moves that piece to the front (#promote), so it waits for at most
+	 * the pieces in flight. A failed piece leaves its chunks to lazy
+	 * reads. No claim outlives it.
+	 */
+	async #prefetchList(list: readonly PrefetchRange[], validator: string): Promise<void> {
+		const cs = this.chunkSize, pieces: PrefetchPiece[] = [];
+		for (const [off, len] of list) {
+			let cur: PrefetchPiece | null = null;
+			for (let c = Math.floor(off / cs), c1 = Math.ceil((off + len) / cs); c < c1; c++) {
+				if (this.chunks.has(c) || this.pending.has(c)) {
+					cur = null;
+					continue;
+				}
+				if (!cur || c - cur.c0 >= this.maxChunks || c >= this.#partEnd(cur.c0)) {
+					cur = { c0: c, c1: c, settle: new Map() };
+					pieces.push(cur);
+				}
+				this.#claim(c, c + 1, cur.settle);
+				cur.c1 = c + 1;
+				this.#queued.set(c, cur);
+				this.stats.prefetch += Math.min(cs, this.size - c * cs);
+			}
+		}
+		if (!pieces.length) return;
+		this.#queue = [...pieces];
+		this.stats.prefetchState = "running";
+		let failed = false;
+		const run = async () => {
+			for (let p: PrefetchPiece | undefined; (p = this.#queue.shift());) {
+				for (let c = p.c0; c < p.c1; c++) this.#queued.delete(c);
+				try {
+					await this.#pull(p.c0, p.c1, p.settle, validator, "prefetch", (k) => { this.stats.prefetchBytes += k; });
+				} catch (e) {
+					failed = true;
+					this.log(`[host] ${this.url}: prefetch ${p.c0 * cs}-${Math.min(this.size, p.c1 * cs) - 1} failed (${(e as Error)?.message ?? e}); reading it lazily`);
+				}
+			}
+		};
+		try {
+			await Promise.all(Array.from({ length: Math.min(PREFETCH_PARALLEL, pieces.length) }, run));
+		} catch {
+			failed = true;
+		} finally {
+			this.#queue = [];
+			this.#queued.clear();
+			for (const p of pieces) for (const c of [...p.settle.keys()]) this.#release(p.settle, c);
+			this.stats.prefetchState = failed ? "failed" : "done";
+		}
+	}
+
+	/** A read waits for chunk c: if its list prefetch piece has not started, it goes first. */
+	#promote(c: number): void {
+		const p = this.#queued.get(c);
+		const i = p ? this.#queue.indexOf(p) : -1;
+		if (i > 0) this.#queue.unshift(...this.#queue.splice(i, 1));
+	}
+
+	/** Mark chunks [c0, c1) that are neither here nor on their way as on their way, their settle functions in `settle`. */
+	#claim(c0: number, c1: number, settle: Map<number, () => void>): void {
+		for (let c = c0; c < c1; c++) {
+			if (this.chunks.has(c) || this.pending.has(c)) continue;
+			this.pending.set(c, new Promise<void>((resolve) => settle.set(c, resolve)));
+		}
+	}
+
+	/** Settle chunk c if `settle` claimed it (#claim): it is here, or left to lazy reads. */
+	#release(settle: Map<number, () => void>, c: number): void {
+		const s = settle.get(c);
+		if (!s) return;
+		settle.delete(c);
+		this.pending.delete(c);
+		s();
+	}
+
+	/**
+	 * Fetch [start, end) in one request per part, one after the other. All
+	 * its chunks that are not here are claimed first (#claim), so a read in
+	 * a later part waits for that part's request instead of asking for its
+	 * chunks itself. [0, size) of an image in one object: a plain GET (no
+	 * Range header). A failure rejects and settles the chunks that did not
 	 * arrive without data, so their reads fall back to lazy ranges.
 	 */
 	async #stream(start: number, end: number, validator: string, what: string, count: (n: number) => void): Promise<void> {
 		const cs = this.chunkSize, whole = start === 0 && end >= this.size && this.#parts.length === 1;
-		// One request per part.
-		const cut = this.#partEnd(Math.floor(start / cs)) * cs;
-		if (!whole && cut < Math.min(end, this.size)) {
-			await this.#stream(start, cut, validator, what, count);
-			return this.#stream(cut, end, validator, what, count);
-		}
-		let c0 = Math.floor(start / cs), c1 = Math.ceil(Math.min(end, this.size) / cs);
-		if (!whole) {
-			while (c0 < c1 && (this.chunks.has(c0) || this.pending.has(c0))) c0++;
-			while (c1 > c0 && (this.chunks.has(c1 - 1) || this.pending.has(c1 - 1))) c1--;
-		}
-		if (c0 >= c1) return;
+		const c0 = Math.floor(start / cs), c1 = Math.ceil(Math.min(end, this.size) / cs);
 		const settle = new Map<number, () => void>();
-		for (let c = c0; c < c1; c++) {
-			if (this.chunks.has(c) || this.pending.has(c)) continue;
-			const p = new Promise<void>((resolve) => settle.set(c, resolve));
-			this.pending.set(c, p);
+		this.#claim(c0, c1, settle);
+		try {
+			if (whole) {
+				if (settle.size) await this.#pull(c0, c1, settle, validator, what, count, true);
+				return;
+			}
+			for (let a = c0; a < c1;) {
+				const e = Math.min(c1, this.#partEnd(a));
+				await this.#pull(a, e, settle, validator, what, count);
+				a = e;
+			}
+		} finally {
+			for (const c of [...settle.keys()]) this.#release(settle, c);
 		}
-		const done = (c: number) => {
-			const s = settle.get(c);
-			if (!s) return;
-			settle.delete(c);
-			this.pending.delete(c);
-			s();
-		};
-		const from = whole ? 0 : c0 * cs, to = whole ? this.size : Math.min(this.size, c1 * cs);
+	}
+
+	/**
+	 * Fetch the chunks of [c0, c1), all in one part, that `settle` claimed
+	 * (#claim) in one request, from the first to the last of them (none: no
+	 * request), streamed: each chunk is kept as soon as its bytes are in,
+	 * and its readers resume. Chunks in between that were not claimed are
+	 * left as they are. `whole`: the image, in a plain GET. Every response is
+	 * checked like a lazy range (size, and the validator whether strict or
+	 * not: a cached copy of another image must not mix in). Whatever happens,
+	 * the claimed chunks of [c0, c1) are settled when it returns or throws.
+	 */
+	async #pull(c0: number, c1: number, settle: Map<number, () => void>, validator: string, what: string,
+		count: (n: number) => void, whole = false): Promise<void> {
+		const cs = this.chunkSize;
+		// The request: from the first claimed chunk to the last.
+		let a = c0, e = c1;
+		if (!whole) {
+			while (a < e && !settle.has(a)) a++;
+			while (e > a && !settle.has(e - 1)) e--;
+			if (a >= e) return;
+		}
+		const from = whole ? 0 : a * cs, to = whole ? this.size : Math.min(this.size, e * cs);
 		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 		try {
 			this.stats.requests++;
@@ -1547,7 +1686,7 @@ export class HttpBase implements DiskBase {
 					if (fill === cs || at === to) {
 						const c = Math.floor((at - 1) / cs);
 						if (!this.chunks.has(c)) this.#put(c, fill === cs ? cur : cur.subarray(0, fill));
-						done(c);
+						this.#release(settle, c);
 						cur = new Uint8Array(cs);
 						fill = 0;
 					}
@@ -1561,7 +1700,7 @@ export class HttpBase implements DiskBase {
 			void reader?.cancel().catch(() => {});
 			throw e;
 		} finally {
-			for (const c of [...settle.keys()]) done(c);
+			for (let c = c0; c < c1; c++) this.#release(settle, c);
 		}
 	}
 }

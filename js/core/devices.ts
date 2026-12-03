@@ -31,7 +31,7 @@
 //          caller's thread: in worker mode the worker's NetStack passes the
 //          tunnel's packets to the owner, net-tunnel.ts RemoteTunnel)
 
-import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats, type HttpPart } from "./block.ts";
+import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats, type HttpPart, type PrefetchRange } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
@@ -71,8 +71,8 @@ export interface HttpDiskSpec extends SpecCommon {
 	persist?: string;
 	/** No overlay: the guest's writes fail (EROFS), and every range must come from the image first seen (HttpBase strict). `persist` is ignored. */
 	readOnly?: boolean;
-	/** Bytes to fetch ahead at open, in one streaming request (HttpBaseOptions.prefetch); default: what the image's distro header says; false: none. */
-	prefetch?: number | false;
+	/** Bytes to fetch ahead at open, in one streaming request, or the [offset, length] ranges to (HttpBaseOptions.prefetch); default: what the image's distro header says; false: none. */
+	prefetch?: number | false | PrefetchRange[];
 	/** The image's size, from a manifest: no readable Content-Range is needed (HttpBaseOptions.size); the URL must name the content. */
 	size?: number;
 	/** The image as several objects, `url` the first one's (HttpBaseOptions.parts); their URLs must name the content. */
