@@ -147,7 +147,7 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
-  with a fake client (155 cases, the failures that must reach the guest
+  with a fake client (156 cases, the failures that must reach the guest
   included: refused and unusable pipelines, lost devices; a pattern fill
   to VK_WHOLE_SIZE; small fills between dispatches with push constants
   (the upload space each takes); a pipeline made
@@ -168,7 +168,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   creation and one refused as a storage texel buffer, a compute stage
   with every storage buffer slot taken and a texel buffer more (refused,
   named); external present:
-  tokens, export ids, pictures premultiplied and opaque, every ref that
+  tokens, random export ids (another connection's image not named by
+  the ids a counter would give), pictures premultiplied and opaque,
+  every ref that
   must resolve to null). `vk/naga/test/run.ts`: the translator on the shaders
   in `vk/naga/test/shaders/`, validated in a real WebGPU (pushpack.comp
   also runs and compares every value of a repacked push block, and
@@ -504,7 +506,10 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   which the base's `wland` launcher passes where `wlandr --version` lists
   `external-buffers`, and a page with `resolveExternal`: web.md, Wayland
   desktop) and the swapchain is B8G8R8A8, the ICD makes one wl_buffer per
-  swapchain image named (token << 32) | export id, and a present is a
+  swapchain image named (token << 32) | export id (both random: wland
+  names the client that attached a buffer only by its Wayland
+  connection, which the host cannot tie to a Vulkan connection, so
+  another client must guess 64 bits to show it), and a present is a
   request without pixels whose reply (after the validation of earlier
   submits) comes before the commit. The page resolves each commit with
   `vm.vk.externalImage()`: a copy of the GPUTexture into a WebGPU

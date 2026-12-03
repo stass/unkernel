@@ -1915,7 +1915,10 @@ async function externalPresent(device, adapter) {
 	image(3);
 	const ids = (await cl.req({ op: "exportImages", images: [1, 2] })).json.ids;
 	const again = (await cl.req({ op: "exportImages", images: [2] })).json.ids;
-	check("external: export ids", JSON.stringify(ids) === "[1,2]" && JSON.stringify(again) === "[2]", `${JSON.stringify(ids)} ${JSON.stringify(again)}`);
+	// random (unguessable: another client must guess the token and the export id), non-zero,
+	// distinct; an image exported again keeps its id (not all below 2^16 but by a 2^-32 chance)
+	const u32 = (e) => Number.isInteger(e) && e > 0 && e <= 0xffffffff;
+	check("external: export ids", ids.length === 2 && ids.every(u32) && ids[0] !== ids[1] && ids.some((e) => e > 0xffff) && again.length === 1 && again[0] === ids[1], `${JSON.stringify(ids)} ${JSON.stringify(again)}`);
 	// premultiplied: R 0.5, G 0.25, B 0, A 0.5 (straight 255,128,0 at alpha 128)
 	cl.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdClearColorImage", image: 1, color: { float32: [0.5, 0.25, 0, 0.5] }, ranges: [{ aspectMask: 1, levelCount: 1, layerCount: 1 }] }] });
 	const before = renderer.stats.bytesRead;
@@ -1966,10 +1969,23 @@ async function externalPresent(device, adapter) {
 	const ids2 = (await cl.req({ op: "exportImages", images: [1] })).json.ids;
 	await cl.req({ op: "present", image: 1, readback: 0, external: 1 });
 	const gone = renderer.external({ id: id(ids[0]), width: W, height: H, format: AR24, flags: 0 });
-	check("external: a destroyed image's id resolves to null, ids are not reused", gone === null && ids2[0] === big + 1, `${gone} new id ${ids2[0]}`);
+	check("external: a destroyed image's id resolves to null, ids are not reused", gone === null && u32(ids2[0]) && ![...ids, big].includes(ids2[0]), `${gone} new id ${ids2[0]}`);
 	cl.conn.close();
 	const closed = renderer.external({ id: id(ids2[0]), width: W, height: H, format: AR24, flags: 0 });
 	check("external: a closed connection's ids resolve to null", closed === null && renderer.stats.externalImages === 6, `${closed} images ${renderer.stats.externalImages}`);
+	// another client that learnt only the token (or guesses it) cannot name the image by
+	// the export ids a counter would give (1, 2, ...): it must guess 32 bits more
+	other.post({ op: "vkCreateImage", id: 1, imageType: 1, format: 44, extent: { width: W, height: H, depth: 1 }, mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 0, usage: 0x10 | 0x1 | 0x2 });
+	const oid = (await other.req({ op: "exportImages", images: [1] })).json.ids[0];
+	other.post({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdClearColorImage", image: 1, color: { float32: [0, 1, 0, 1] }, ranges: [{ aspectMask: 1, levelCount: 1, layerCount: 1 }] }] });
+	await other.req({ op: "present", image: 1, readback: 0, external: 1 });
+	const guessed = [1, 2, 3].filter((lo) => {
+		const bmp = renderer.external({ id: id(lo, t2), width: W, height: H, format: XR24, flags: 0 });
+		bmp?.close();
+		return bmp !== null;
+	});
+	const real = px(renderer.external({ id: id(oid, t2), width: W, height: H, format: XR24, flags: 0 }));
+	check("external: export ids are not guessable from the token", near(real, [0, 255, 0, 255]) && !guessed.length, `id ${oid} guessed ${guessed.join(",")} picture ${real}`);
 	other.conn.close();
 	// a renderer told not to offer it (the SDK's canvas probe failed): no token, exportImages refused
 	const off = new VkRenderer({ device, adapter, shaders: fakeTranslator, external: false, log: (l) => logs.push(`[ext-off] ${l}`) });

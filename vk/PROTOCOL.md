@@ -722,10 +722,15 @@ sides can (Amendments, "External present").
     uses external present.
   - `{"op":"exportImages","r":N,"images":[ids]}` -> `{"r":N,"ids":[E...]}`:
     an export id per swapchain image (2D, single-sampled, B8G8R8A8 or
-    R8G8B8A8, sRGB or not). Export ids count up per connection from 1 and
-    are never given to another image (an image exported again keeps its
-    id). `err` (not offered, not an image, a format it cannot show) is a
-    refusal, NOT a lost device: the ICD presents that swapchain by readback.
+    R8G8B8A8, sRGB or not). Export ids are random non-zero u32s, never
+    given to another image of the connection (an image exported again
+    keeps its id). The page's compositor names the client that attached
+    a buffer only by its Wayland connection, which the host cannot tie to
+    a Vulkan connection, so the id is all that keeps one Wayland client
+    from showing another's image in its window: random token and export
+    id, it has to guess 64 bits. `err` (not offered, not an image, a
+    format it cannot show) is a refusal, NOT a lost device: the ICD
+    presents that swapchain by readback.
   - The ICD uses it when the hello has the token, the compositor advertises
     the global (wland does only with a relay started with
     `--external-buffers` and a page that resolves them), the swapchain is

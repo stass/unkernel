@@ -119,7 +119,13 @@ export function newStats(): VkStats {
 	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0 };
 }
 
-/** wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the ICD made it, is (token << 32) | export id. */
+/**
+ * wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the
+ * ICD made it, is (token << 32) | export id, both random: wland names the
+ * client that attached the buffer only by its Wayland connection, which the
+ * host cannot tie to a Vulkan connection, so a client that would show
+ * another's image has to guess all 64 bits.
+ */
 export interface VkExternalRef {
 	id: bigint;
 	width: number;
@@ -539,9 +545,16 @@ export class Conn implements VkConnection {
 	/** the hello's engineName, and whether a draw in the orientation its pipelines were not made for was logged (once) */
 	engineName = "";
 	flipMissLogged = false;
-	/** export id (the low 32 bits) -> the image it names; ids are never given twice */
+	/** export id (the low 32 bits) -> the image it names */
 	exported = new Map<number, { id: number; img: any }>();
-	nextExport = 1;
+	/**
+	 * The n-th export id is (exportMul * n + exportAdd) mod 2^32, both drawn at
+	 * the first export, exportMul odd: a permutation of the u32s, so no id is
+	 * given twice on this connection, and none can be guessed from the token.
+	 */
+	exportMul = 0;
+	exportAdd = 0;
+	exportCount = 0;
 	closeFn?: () => void;
 	/** "r" of deferred replies not sent yet (answered with err at device loss) */
 	pending = new Set<number>();
@@ -1658,7 +1671,11 @@ const handlers: Record<string, Handler> = {
 		};
 	},
 
-	/** External present: an export id for each swapchain image (the low 32 bits of its wland external id). */
+	/**
+	 * External present: an export id for each swapchain image (the low 32 bits
+	 * of its wland external id), random so that the token is not all another
+	 * client must guess.
+	 */
 	exportImages(c, msg) {
 		if (!c.token) throw new Error("external present is not offered on this connection (no token)");
 		const imgs = (Array.isArray(msg.images) ? msg.images : []).map((id: number) => {
@@ -1670,8 +1687,15 @@ const handlers: Record<string, Handler> = {
 		});
 		const ids = imgs.map((img: any, i: number) => {
 			if (!img.exportId) {
-				if (c.nextExport > 0xffffffff) throw new Error("export ids exhausted");
-				img.exportId = c.nextExport++;
+				if (!c.exportMul) {
+					const [mul, add] = globalThis.crypto.getRandomValues(new Uint32Array(2));
+					c.exportMul = mul! | 1;
+					c.exportAdd = add!;
+				}
+				do {
+					if (c.exportCount > 0xffffffff) throw new Error("export ids exhausted");
+					img.exportId = (Math.imul(c.exportMul, c.exportCount++) + c.exportAdd) >>> 0;
+				} while (!img.exportId);
 				c.exported.set(img.exportId, { id: msg.images[i], img });
 			}
 			return img.exportId;
