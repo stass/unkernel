@@ -447,6 +447,13 @@ test("snapshots: a CowDisk's write generation starts with the first write after 
 	assert.match(snapshotDiskMismatch([d.snapshotState()], [d2]) ?? "", /written after the snapshot \(generation 7, the snapshot has 6\)/);
 });
 
+test("snapshots: an image in parts is named by its first part in a refusal", () => {
+	const parts = (h: string) => `https://s.example/desktop-${h}-0.part 262144 https://s.example/desktop-${h}-1.part 262144 https://s.example/desktop-${h}-2.part 3`;
+	const disk = { size: 524291, readOnly: true, snapshotState: () => ({ name: parts("new"), identity: `base ${parts("new")}`, gen: 0 }) } as unknown as BlockDevice;
+	assert.equal(snapshotDiskMismatch([{ name: parts("old"), identity: `base ${parts("old")}`, gen: 0 }], [disk]),
+	    "disk wda (desktop-new-0.part and 2 more parts) is not the disk of the snapshot (desktop-old-0.part and 2 more parts)");
+});
+
 test("snapshots: adopted disks are checked for their count, sizes, read-only flags and being unwritten", async () => {
 	const { d } = await openDisk();
 	await wr(d, 0, fill(1));
